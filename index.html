@@ -82,7 +82,7 @@ h2 { font-size: 13px; letter-spacing: .04em; color: var(--muted); margin: 0 0 8p
 .row .steps span { display: flex; align-items: center; gap: 8px; }
 .row .steps button { width: 52px; height: 40px; padding: 0; line-height: 1; font-size: 24px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: inherit; touch-action: manipulation; }
 .hd { font-size: 12px; color: var(--muted); }
-input[type=text], textarea {
+input[type=text], input[type=password], textarea {
   width: 100%; font: inherit; font-size: 16px; color: var(--fg); background: var(--bg);
   border: 1px solid var(--line); border-radius: 8px; padding: 9px 8px; min-width: 0;
 }
@@ -399,6 +399,16 @@ input.ocr { outline: 3px solid #e0a800; background: rgba(224, 168, 0, .16) !impo
     <div class="btns"><button type="button" class="main" id="packSave">사진 한꺼번에 저장</button></div>
     <p class="hint" id="packHint"></p>
   </section>
+
+  <section>
+    <h2>집 PC로 보내기</h2>
+    <p class="hint" style="margin:0 0 8px"><b>운전현황 사진 1장을 먼저</b>, 이어서 <b>트렌드 1·2와 운전상황 1·2를 한 묶음</b>으로 집 PC에 넘기면 (여분 사진은 보내지 않음), 집 PC가 업무방에 대신 보냅니다. 앞서 보내 둔 것이 있으면 새 것으로 바뀝니다.</p>
+    <p class="hd" style="margin:0 0 4px">전달 코드 (처음 한 번만)</p>
+    <input type="password" id="homeCode" autocomplete="off" placeholder="받은 코드 입력">
+    <div class="btns"><button type="button" class="main" id="homeSend">집으로 보내기 (7시에 전송)</button></div>
+    <div class="btns"><button type="button" id="homeNow">지금 바로 전송</button></div>
+    <p class="hint" id="homeHint" role="status"></p>
+  </section>
 </div>
 
 <div class="cropper" id="cropper" hidden>
@@ -621,6 +631,7 @@ let imgTimer = null;
 function renderImgSoon() { clearTimeout(imgTimer); imgTimer = setTimeout(renderImg, 120); }
 new MutationObserver(renderImgSoon).observe($("out"), { childList: true, characterData: true, subtree: true });
 window.OPS_MSG_READY = () => build().missing.length === 0;
+window.OPS_TEXT = () => build();
 window.OPS_MSG = () => new Promise(res => { const c = renderImg(); if (!c) return res(null); c.toBlob(res, "image/jpeg", 0.92); });
 $("saveImg").addEventListener("click", async () => {
   const blob = await window.OPS_MSG();
@@ -1773,9 +1784,14 @@ function packUpdate() {
   $("packSave").textContent = n ? `사진 ${n}장 한꺼번에 저장` : "저장할 사진이 없습니다";
   $("packSave").disabled = !n;
 }
-$("packSave").addEventListener("click", async () => {
+// 집으로 보낼 때: 메시지 사진은 항상 넣고, 여분(값 읽기용) 사진은 뺀다
+function homeItems() {
+  return [{ kind: "msg", ready: true, label: "운전현황" }]
+    .concat(packItems().filter(x => x.kind !== "msg" && !(x.kind === "extra" && x.i === 2)));
+}
+async function packFiles(items = packItems()) {
   const files = []; let k = 0;
-  for (const x of packItems()) {
+  for (const x of items) {
     if (!x.ready) continue;
     k++;
     if (x.kind === "msg") {
@@ -1794,8 +1810,72 @@ $("packSave").addEventListener("click", async () => {
       files.push(new File([f], `${pad(k)}_status${x.i + 1}_${stamp()}.${ext}`, { type: f.type || "image/jpeg" }));
     }
   }
+  return files;
+}
+$("packSave").addEventListener("click", async () => {
+  const files = await packFiles();
   if (files.length) saveFiles(files, $("packHint"));
 });
+
+/* ---------- 집 PC로 보내기 ---------- */
+const HOME_URL = "https://ops-relay.kimgh870209.workers.dev/send";
+const CODE_STORE = "ops-home-code";
+try { $("homeCode").value = localStorage.getItem(CODE_STORE) || ""; } catch (e) {}
+// 전송량을 줄이려고 긴 변을 2000px로 맞춘 JPEG로 바꾼다
+function shrink(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file), im = new Image();
+    im.onload = () => {
+      const sc = Math.min(1, 2000 / Math.max(im.naturalWidth, im.naturalHeight));
+      const c = document.createElement("canvas"); c.width = Math.round(im.naturalWidth * sc); c.height = Math.round(im.naturalHeight * sc);
+      c.getContext("2d").drawImage(im, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url); resolve(c.toDataURL("image/jpeg", 0.9).split(",")[1]);
+    };
+    im.onerror = () => { URL.revokeObjectURL(url); reject(new Error("사진을 읽지 못했습니다")); };
+    im.src = url;
+  });
+}
+let homeBusy = false;
+async function sendHome(when) {
+  if (homeBusy) return;
+  const say = t => { $("homeHint").textContent = t; };
+  const code = $("homeCode").value.trim();
+  if (!code) { say("전달 코드를 입력해 주세요."); return; }
+  const msg = window.OPS_TEXT();
+  if (msg.missing.length) { say("메시지 입력 칸이 비어 있어 보내지 않았습니다: " + msg.missing.join(", ")); return; }
+  const now = new Date();
+  if (when === "7" && now.getHours() >= 7) {
+    if (!confirm("7시가 지났습니다. 지금 바로 전송할까요?")) return;
+    when = "now";
+  }
+  homeBusy = true;
+  try {
+    say("사진을 준비하는 중입니다…");
+    const items = homeItems();
+    const missing = items.filter(x => !x.ready).map(x => x.label);
+    const photos = [];
+    // group 0 = 먼저 따로 보내는 운전현황, 1 = 함께 묶어 보내는 사진
+    for (const f of await packFiles(items)) photos.push({ group: f.name.includes("_message_") ? 0 : 1, data: await shrink(f) });
+    if (!photos.some(p => p.group === 0)) { say("운전현황 사진을 만들지 못해 보내지 않았습니다."); return; }
+    const at = when === "7" ? "오늘 7시에" : "지금 바로";
+    if (!confirm(`${at} 업무방에 보냅니다.\n1) 운전현황 1장  2) 트렌드·운전상황 ${photos.length - 1}장 묶음${missing.length ? "\n\n⚠ 빠진 사진: " + missing.join(", ") : ""}\n\n${msg.text.split("\n").slice(0, 7).join("\n")}\n…\n\n오늘 값이 맞나요?`)) { say("보내지 않았습니다."); return; }
+    say("보내는 중입니다…");
+    const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const res = await fetch(HOME_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Code": encodeURIComponent(code) },
+      body: JSON.stringify({ date, when, photos }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) { say("보내지 못했습니다: " + (out.error || res.status)); return; }
+    try { localStorage.setItem(CODE_STORE, code); } catch (e) {}
+    say(`집으로 넘겼습니다 (${out.sender}, 사진 ${photos.length}장). ${at} 전송됩니다. 카톡에서 결과를 확인해 주세요.`);
+  } catch (e) {
+    say("보내지 못했습니다. 인터넷 연결을 확인해 주세요. (" + e.message + ")");
+  } finally { homeBusy = false; }
+}
+$("homeSend").addEventListener("click", () => sendHome("7"));
+$("homeNow").addEventListener("click", () => sendHome("now"));
 document.addEventListener("tabshow", e => { if (e.detail === "pack") packUpdate(); });
 
 /* ---------- 워터마크 설정 ---------- */

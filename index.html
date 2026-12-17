@@ -187,7 +187,7 @@ input.ocr { outline: 3px solid #e0a800; background: rgba(224, 168, 0, .16) !impo
     <p class="sub" id="today"></p>
     <button type="button" id="shotBtn" style="display:block;width:100%;padding:14px;margin:6px 0 0;border:0;border-radius:12px;background:#1a3fb0;color:#fff;font-size:18px;font-weight:700">📷 DCS 화면 찍어서 값 채우기</button>
     <input type="file" id="shotFile" accept="image/*" capture="environment" hidden>
-    <p class="hint" id="shotStatus" aria-live="polite"></p>
+    <p class="hint" id="shotStatus" aria-live="polite">화면 정면에서, 조금 떨어져 화면 전체가 나오게 찍어 주세요.</p>
     <p class="hint ocrnote" id="ocrNote" hidden>노란 칸은 요약 화면 사진에서 읽은 값입니다. 화면과 맞는지 꼭 확인하세요. 직접 고치면 노란색이 사라집니다.</p>
   </header>
 
@@ -1468,14 +1468,14 @@ async function scanExtra(i) {
     }
   });
 }
-/* ---------- 맞춤 틀 촬영: 틀 안쪽만 잘라 바로 읽는다 ---------- */
+/* ---------- DCS 화면 찍어서 바로 읽기 ---------- */
 function readShot(file) {
   const st = $("shotStatus");
   st.className = "hint"; st.textContent = "사진에서 값 읽는 중… (처음에는 1~2분 걸릴 수 있습니다)";
   ocrQueue = ocrQueue.then(async () => {
     try {
       const res = await readSummary(file);
-      if (res._err) { st.className = "hint warn"; st.textContent = "요약 화면을 알아보지 못했습니다. 틀에 맞춰 다시 찍어 주세요. 입력 칸은 바꾸지 않았습니다."; return; }
+      if (res._err) { st.className = "hint warn"; st.textContent = "요약 화면을 알아보지 못했습니다. 화면 정면에서 조금 떨어져 다시 찍어 주세요. 입력 칸은 바꾸지 않았습니다."; return; }
       // 어제 값이 섞여 나가지 않도록, 읽을 칸을 먼저 모두 비운다
       OCR_IDS.forEach(id => { fillField(id, ""); $(id).classList.remove("ocr"); });
       const { got, maybe } = applyReading(res);
@@ -1489,56 +1489,8 @@ function readShot(file) {
     }
   });
 }
-// 틀 안에 옅게 그려 주는 값 상자 위치 (기준 화면 좌표)
-function guideSvg() {
-  const boxes = Object.values(TPL.boxes).map(b => `<rect x="${b[0]}" y="${b[1]}" width="${b[2] - b[0]}" height="${b[3] - b[1]}" fill="none" stroke="#ffe14d" stroke-width="5"/>`).join("");
-  return `<rect x="4" y="4" width="1963" height="1992" fill="none" stroke="#fff" stroke-width="10"/>` + boxes;
-}
-async function openShot() {
-  const fallback = () => $("shotFile").click();
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return fallback();
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
-  } catch (e) { return fallback(); }
-  const box = document.createElement("div");
-  box.id = "shotCam"; box.style.cssText = "position:fixed;inset:0;z-index:1000;background:#000";
-  box.innerHTML = `<video playsinline muted autoplay style="position:absolute;left:0;top:0;width:100%;height:calc(100% - 130px);object-fit:contain"></video>
-    <svg viewBox="0 0 1971 2000" style="position:absolute;pointer-events:none;opacity:.75">${guideSvg()}</svg>
-    <p style="position:absolute;left:0;right:0;bottom:84px;margin:0;text-align:center;color:#fff;font-size:15px">노란 네모가 화면의 숫자에 겹치게 맞춰 주세요</p>
-    <div style="position:absolute;left:12px;right:12px;bottom:18px;display:flex;gap:10px">
-      <button type="button" data-a="cancel" style="flex:1;padding:16px;border:1px solid #666;border-radius:12px;background:#111;color:#fff;font-size:17px">취소</button>
-      <button type="button" data-a="take" style="flex:2;padding:16px;border:0;border-radius:12px;background:#6cb4e4;color:#000;font-size:18px;font-weight:700">찍기</button></div>`;
-  document.body.appendChild(box);
-  const video = box.querySelector("video"), svg = box.querySelector("svg");
-  video.srcObject = stream; video.play().catch(() => {});
-  // 틀의 위치를 카메라 화소 좌표로 정하고, 보이는 화면에 맞춰 겹쳐 놓는다
-  const frame = () => {
-    const vw = video.videoWidth, vh = video.videoHeight;
-    const w = Math.min(vw * 0.94, vh * 0.94 * 1971 / 2000), h = w * 2000 / 1971;
-    return { vw, vh, x: (vw - w) / 2, y: (vh - h) / 2, w, h };
-  };
-  const place = () => {
-    const f = frame(); if (!f.vw) return;
-    const s = Math.min(video.clientWidth / f.vw, video.clientHeight / f.vh);
-    svg.style.left = (video.clientWidth - f.vw * s) / 2 + f.x * s + "px";
-    svg.style.top = (video.clientHeight - f.vh * s) / 2 + f.y * s + "px";
-    svg.style.width = f.w * s + "px"; svg.style.height = f.h * s + "px";
-  };
-  video.addEventListener("loadedmetadata", place); video.addEventListener("resize", place); window.addEventListener("resize", place);
-  const close = () => { stream.getTracks().forEach(t => t.stop()); window.removeEventListener("resize", place); box.remove(); };
-  box.querySelector('[data-a="cancel"]').addEventListener("click", close);
-  box.querySelector('[data-a="take"]').addEventListener("click", () => {
-    const f = frame(); if (!f.vw) return;
-    const m = f.w * 0.03;                                  // 틀보다 조금 넓게 잘라 가장자리 글자를 살린다
-    const x0 = Math.max(0, f.x - m), y0 = Math.max(0, f.y - m), x1 = Math.min(f.vw, f.x + f.w + m), y1 = Math.min(f.vh, f.y + f.h + m);
-    const c = document.createElement("canvas"); c.width = Math.round(x1 - x0); c.height = Math.round(y1 - y0);
-    c.getContext("2d").drawImage(video, x0, y0, x1 - x0, y1 - y0, 0, 0, c.width, c.height);
-    close();
-    c.toBlob(b => { if (b) readShot(new File([b], "dcs.jpg", { type: "image/jpeg" })); }, "image/jpeg", 0.95);
-  });
-}
-$("shotBtn").addEventListener("click", openShot);
+// 기본 카메라로 찍는다: 화면 캡처(영상)보다 선명하고, 멀리서 찍어도 라벨을 찾아 맞춘다
+$("shotBtn").addEventListener("click", () => $("shotFile").click());
 $("shotFile").addEventListener("change", () => { const f = $("shotFile").files[0]; if (f) readShot(f); $("shotFile").value = ""; });
 
 document.addEventListener("tabshow", e => {

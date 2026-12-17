@@ -82,7 +82,7 @@ h2 { font-size: 13px; letter-spacing: .04em; color: var(--muted); margin: 0 0 8p
 .row .steps span { display: flex; align-items: center; gap: 8px; }
 .row .steps button { width: 52px; height: 40px; padding: 0; line-height: 1; font-size: 24px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: inherit; touch-action: manipulation; }
 .hd { font-size: 12px; color: var(--muted); }
-input[type=text], input[type=password], textarea {
+input[type=text], input[type=password], input[type=time], textarea {
   width: 100%; font: inherit; font-size: 16px; color: var(--fg); background: var(--bg);
   border: 1px solid var(--line); border-radius: 8px; padding: 9px 8px; min-width: 0;
 }
@@ -406,7 +406,11 @@ input.ocr { outline: 3px solid #e0a800; background: rgba(224, 168, 0, .16) !impo
     <p class="hd" style="margin:0 0 4px">전달 코드 (처음 한 번만)</p>
     <input type="password" id="homeCode" autocomplete="off" placeholder="받은 코드 입력">
     <div class="btns"><button type="button" class="main" id="homeSend">집으로 보내기 (7시에 전송)</button></div>
+    <p class="hd" style="margin:10px 0 4px">다른 시각 (5분 단위)</p>
+    <input type="time" id="homeTime" step="300" value="07:00">
+    <div class="btns"><button type="button" id="homeAt">고른 시각에 전송</button></div>
     <div class="btns"><button type="button" id="homeNow">지금 바로 전송</button></div>
+    <p class="hint">시각을 정한 것은 집 PC가 받자마자 카톡 예약을 겁니다. 지금부터 15분 이상 뒤의 시각만 됩니다. 고쳐서 다시 보낼 때는 카톡 예약 목록에서 앞 예약을 먼저 지워 주세요.</p>
     <p class="hint" id="homeHint" role="status"></p>
   </section>
 </div>
@@ -521,7 +525,7 @@ function build() {
   const r = x => Math.round(x);
   const cc = r(n.gt) + r(n.st), cc2 = r(n.gt2) + r(n.st2);
   const lines = [
-    `${now.getMonth()+1}월 ${now.getDate()}일 07시 이천사업소 운전 현황`,
+    `${now.getMonth()+1}월 ${now.getDate()}일 ${String(window.OPS_HOUR ?? 7).padStart(2,"0")}시 이천사업소 운전 현황`,
     `■ 대기온도 : ${n.temp.toFixed(1)}℃(${v.weather.trim()})`,
     `■ 습도 : ${n.humidity.toFixed(1)}%`,
     `■ 대기압 : ${r(n.pressure)}mbar`,
@@ -1841,13 +1845,18 @@ async function sendHome(when) {
   const say = t => { $("homeHint").textContent = t; };
   const code = $("homeCode").value.trim();
   if (!code) { say("전달 코드를 입력해 주세요."); return; }
-  const msg = window.OPS_TEXT();
-  if (msg.missing.length) { say("메시지 입력 칸이 비어 있어 보내지 않았습니다: " + msg.missing.join(", ")); return; }
+  // when: "now" 또는 "HH:MM"
   const now = new Date();
-  if (when === "7" && now.getHours() >= 7) {
-    if (!confirm("7시가 지났습니다. 지금 바로 전송할까요?")) return;
-    when = "now";
-  }
+  if (when !== "now") {
+    const m = /^(\d\d):(\d\d)/.exec(when);
+    if (!m) { say("보낼 시각을 골라 주세요."); return; }
+    if (Number(m[2]) % 5) { say("분은 5분 단위로 골라 주세요. (예: 06:55, 07:00)"); return; }
+    const target = new Date(now); target.setHours(Number(m[1]), Number(m[2]), 0, 0);
+    if (target - now < 15 * 60000) { say(`${when}은 지났거나 너무 가깝습니다. 15분 이상 뒤의 시각을 고르거나 '지금 바로 전송'을 눌러 주세요.`); return; }
+    window.OPS_HOUR = Number(m[1]);
+  } else window.OPS_HOUR = 7;
+  const msg = window.OPS_TEXT();
+  if (msg.missing.length) { window.OPS_HOUR = 7; say("메시지 입력 칸이 비어 있어 보내지 않았습니다: " + msg.missing.join(", ")); return; }
   homeBusy = true;
   try {
     say("사진을 준비하는 중입니다…");
@@ -1857,7 +1866,7 @@ async function sendHome(when) {
     // group 0 = 먼저 따로 보내는 운전현황, 1 = 함께 묶어 보내는 사진
     for (const f of await packFiles(items)) photos.push({ group: f.name.includes("_message_") ? 0 : 1, data: await shrink(f) });
     if (!photos.some(p => p.group === 0)) { say("운전현황 사진을 만들지 못해 보내지 않았습니다."); return; }
-    const at = when === "7" ? "오늘 7시에" : "지금 바로";
+    const at = when === "now" ? "지금 바로" : `오늘 ${when}에`;
     if (!confirm(`${at} 업무방에 보냅니다.\n1) 운전현황 1장  2) 트렌드·운전상황 ${photos.length - 1}장 묶음${missing.length ? "\n\n⚠ 빠진 사진: " + missing.join(", ") : ""}\n\n${msg.text.split("\n").slice(0, 7).join("\n")}\n…\n\n오늘 값이 맞나요?`)) { say("보내지 않았습니다."); return; }
     say("보내는 중입니다…");
     const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
@@ -1872,9 +1881,10 @@ async function sendHome(when) {
     say(`집으로 넘겼습니다 (${out.sender}, 사진 ${photos.length}장). ${at} 전송됩니다. 카톡에서 결과를 확인해 주세요.`);
   } catch (e) {
     say("보내지 못했습니다. 인터넷 연결을 확인해 주세요. (" + e.message + ")");
-  } finally { homeBusy = false; }
+  } finally { homeBusy = false; window.OPS_HOUR = 7; }
 }
-$("homeSend").addEventListener("click", () => sendHome("7"));
+$("homeSend").addEventListener("click", () => sendHome("07:00"));
+$("homeAt").addEventListener("click", () => sendHome($("homeTime").value));
 $("homeNow").addEventListener("click", () => sendHome("now"));
 document.addEventListener("tabshow", e => { if (e.detail === "pack") packUpdate(); });
 

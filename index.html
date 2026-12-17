@@ -874,10 +874,34 @@ function traceTrend(cv, colors) {
   const T = fitCurve(top), B = fitCurve(bot);
   if (!T || !B || B(w / 3) - T(w / 3) < h * 0.3) return null;
   const zero = x => T(x) + 0.82 * (B(x) - T(x));          // 0% 눈금선의 높이
+  // 왼쪽에 눈금축을 켠 화면에서는 눈금의 색 표시를 선으로 읽지 않도록, 진동 띠가 시작되는 곳부터 잰다
+  let left = Math.round(w * 0.03);
+  if (colors.vib) {
+    let run = 0;
+    for (let x = left; x < w * 0.3; x++) {
+      let n = 0;
+      for (let y = Math.round(zero(x) - h * 0.14); y < zero(x) - 5; y++) if (isDark(...px(x, y))) n++;
+      run = n >= 14 ? run + 1 : 0;
+      if (run >= 8) { left = x - 4; break; }
+    }
+  }
   const out = {};
   for (const [key, is] of Object.entries(colors)) {
+    if (key === "vib") {                                    // 진동은 띠의 위·아래 끝
+      const hi = [], lo = [];
+      for (let x = left; x < w * 0.93; x++) {
+        let a = -1, b = -1;
+        for (let y = Math.round(zero(x) - h * 0.17); y < zero(x) - 5; y++) if (is(...px(x, y))) { if (a < 0) a = y; b = y; }
+        // 맨 위 점에서 이어진 덩어리만 본다 (아래 회색 선은 제외)
+        if (a >= 0) { b = a; for (let y = a + 1, g = 0; y < zero(x) - 5 && g <= 8; y++) { if (is(...px(x, y))) { b = y; g = 0; } else g++; } }
+        if (a >= 0) { hi.push((zero(x) - a) / (zero(x) - T(x))); lo.push((zero(x) - b) / (zero(x) - T(x))); }
+      }
+      const q = (arr, p) => arr.slice().sort((m, n) => m - n)[Math.min(arr.length - 1, Math.floor(p * arr.length))];
+      if (hi.length > w * 0.4) out.vib = { min: q(lo, 0.005), max: q(hi, 0.998) };
+      continue;
+    }
     const hs = [];
-    for (let x = Math.round(w * 0.03); x < w * 0.93; x++) {
+    for (let x = left; x < w * 0.93; x++) {
       const ys = [];
       for (let y = Math.round(T(x)) + 50; y < zero(x) - 5; y++) if (is(...px(x, y))) ys.push(y);
       if (ys.length && ys.length < 40) hs.push((zero(x) - ys[ys.length >> 1]) / (zero(x) - T(x)));
@@ -914,7 +938,7 @@ function fillTrendRange(cv) {
   const say = (msg, cls) => { $("fileHint").textContent += " · " + msg; $("fileHint").className = "hint " + cls; };
   const now = { gt: Number($("gt").value), st: Number($("st").value) };
   if (!(now.gt > 0) || !(now.st > 0)) return say("메시지 입력의 GT·ST 출력을 먼저 채우면 최소·최대를 자동으로 넣습니다.", "warn");
-  const t = traceTrend(cv, { gt: isBlue, st: isRed });
+  const t = traceTrend(cv, { gt: isBlue, st: isRed, vib: isDark });
   if (!t) return say("그래프를 알아보지 못해 최소·최대를 넣지 않았습니다.", "warn");
   const done = [];
   for (const [key, re, name] of [["gt", /^GT/i, "GT"], ["st", /^ST\s*Load/i, "ST"]]) {
@@ -922,6 +946,12 @@ function fillTrendRange(cv) {
     if (i == null || !(t[key].end > 0)) continue;
     const lo = Math.round(now[key] * t[key].min / t[key].end), hi = Math.round(now[key] * t[key].max / t[key].end);
     $("a" + i).value = lo; $("b" + i).value = hi; done.push(`${name} ${lo}~${hi}`);
+  }
+  // 진동: 눈금 0~500 µm
+  const v = rows.find(i => /vib/i.test($("l" + i).value));
+  if (t.vib && v != null) {
+    const um = f => Math.max(0, Math.round((1.012 * f + 0.019) * 500 - 2.5));
+    $("a" + v).value = um(t.vib.min); $("b" + v).value = um(t.vib.max); done.push(`진동 ${um(t.vib.min)}~${um(t.vib.max)}(꼭 확인)`);
   }
   if (done.length) say(`자동 입력: ${done.join(", ")} (지금 값 GT ${now.gt}, ST ${now.st} 기준의 근사값. 확인 후 고치세요)`, "ok");
 }

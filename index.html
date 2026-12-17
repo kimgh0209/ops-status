@@ -78,6 +78,9 @@ h2 { font-size: 13px; letter-spacing: .04em; color: var(--muted); margin: 0 0 8p
 .row { display: grid; grid-template-columns: minmax(0, 1fr) 20px minmax(0, 1fr) minmax(0, .8fr); gap: 6px; align-items: center; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .row > input:first-child { grid-column: 1 / -1; font-weight: 700; }
 .row .tilde { text-align: center; color: var(--muted); }
+.row .steps { grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 10px; font-size: 14px; color: var(--muted); }
+.row .steps span { display: flex; align-items: center; gap: 8px; }
+.row .steps button { width: 52px; height: 40px; padding: 0; line-height: 1; font-size: 24px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: inherit; touch-action: manipulation; }
 .hd { font-size: 12px; color: var(--muted); }
 input[type=text], textarea {
   width: 100%; font: inherit; font-size: 16px; color: var(--fg); background: var(--bg);
@@ -671,7 +674,20 @@ function savePref() {
 rows.forEach(i => {
   const r = document.createElement("div"); r.className = "row";
   r.innerHTML = `<input type="text" id="l${i}" aria-label="항목 ${i+1}"><input type="text" id="a${i}" inputmode="decimal" aria-label="최소 ${i+1}" placeholder="최소"><span class="tilde">~</span><input type="text" id="b${i}" inputmode="decimal" aria-label="최대 ${i+1}" placeholder="최대"><input type="text" id="u${i}" aria-label="단위 ${i+1}">`;
+  const step = document.createElement("div"); step.className = "steps";
+  step.innerHTML = [["a", "최소"], ["b", "최대"]].map(([k, n]) =>
+    `<span><button type="button" data-f="${k}${i}" data-d="-1" aria-label="${n} ${i+1} 줄이기">−</button>${n}<button type="button" data-f="${k}${i}" data-d="1" aria-label="${n} ${i+1} 늘리기">+</button></span>`).join("");
+  r.appendChild(step);
   $("rows").appendChild(r);
+});
+// −/+ : 압력(bar)이나 소수로 적은 값은 0.1씩, 나머지는 1씩
+$("rows").addEventListener("click", e => {
+  const b = e.target.closest("button[data-f]"); if (!b) return;
+  const el = $(b.dataset.f), i = b.dataset.f.slice(1), v = parseFloat(el.value);
+  if (isNaN(v)) return;
+  const fine = /bar/i.test($("u" + i).value) || el.value.includes(".");
+  el.value = (v + Number(b.dataset.d) * (fine ? 0.1 : 1)).toFixed(fine ? 1 : 0);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
 });
 function syncColorButtons() {
   document.querySelectorAll(".sw button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.c === color)));
@@ -821,6 +837,95 @@ function refresh(replace) {
   draw();
 }
 
+// 선 색 판별
+const isBlue = (r, g, b) => b - r > 22 && b - g > 18 && r < 150;
+const isRed = (r, g, b) => r - g > 55 && r - b > 30;
+const isDark = (r, g, b) => Math.max(r, g, b) < 95 && b - r < 22;   // 남색 선은 제외
+
+/* ---------- 트렌드 1: 선 높이로 GT·ST의 최소·최대 구하기 ----------
+   초록 테두리로 그래프 위치와 기울기를 잡고, 파랑(GT)·빨강(ST) 선의 높이를 잰다.
+   선의 오른쪽 끝이 지금 값이므로, 메시지 입력의 현재 GT·ST를 기준으로 비례 환산한다. */
+// 테두리는 모니터·렌즈 때문에 살짝 휘므로 2차 곡선으로 맞춘다 (튀는 점은 빼고 다시 계산)
+function fitCurve(pts) {
+  const solve3 = ps => {
+    const M = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+    ps.forEach(([x, y]) => { const u = x / 1000, r = [1, u, u * u]; for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) M[i][j] += r[i] * r[j]; M[i][3] += r[i] * y; } });
+    for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let j = c; j < 4; j++) M[r][j] -= f * M[c][j]; }
+    const k = M.map((r, i) => r[3] / r[i]);
+    return x => k[0] + k[1] * x / 1000 + k[2] * x * x / 1e6;
+  };
+  let ps = pts, f = null;
+  for (let it = 0; it < 4 && ps.length > 40; it++) {
+    f = solve3(ps);
+    const res = ps.map(p => Math.abs(p[1] - f(p[0]))), med = res.slice().sort((a, b) => a - b)[res.length >> 1];
+    ps = ps.filter((p, i) => res[i] <= Math.max(3, 2.5 * med));
+  }
+  return ps.length > 40 ? f : null;
+}
+function traceTrend(cv, colors) {
+  const w = cv.width, h = cv.height, d = cv.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+  const px = (x, y) => { const i = (y * w + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+  const green = (x, y) => { const [r, g, b] = px(x, y); return g - r > 35 && g - b > 35 && g > 100; };
+  const top = [], bot = [];
+  for (let x = Math.round(w * 0.03); x < w * 0.95; x += 3) {
+    for (let y = 0; y < h * 0.4; y++) if (green(x, y)) { top.push([x, y]); break; }
+    for (let y = h - 1; y > h * 0.5; y--) if (green(x, y)) { bot.push([x, y]); break; }
+  }
+  const T = fitCurve(top), B = fitCurve(bot);
+  if (!T || !B || B(w / 3) - T(w / 3) < h * 0.3) return null;
+  const zero = x => T(x) + 0.82 * (B(x) - T(x));          // 0% 눈금선의 높이
+  const out = {};
+  for (const [key, is] of Object.entries(colors)) {
+    const hs = [];
+    for (let x = Math.round(w * 0.03); x < w * 0.93; x++) {
+      const ys = [];
+      for (let y = Math.round(T(x)) + 50; y < zero(x) - 5; y++) if (is(...px(x, y))) ys.push(y);
+      if (ys.length && ys.length < 40) hs.push((zero(x) - ys[ys.length >> 1]) / (zero(x) - T(x)));
+    }
+    if (hs.length < w * 0.4) return null;
+    const med = a => a.slice().sort((p, q) => p - q)[a.length >> 1];
+    const sm = hs.map((_, i) => med(hs.slice(Math.max(0, i - 7), i + 8)));
+    out[key] = { min: Math.min(...sm), max: Math.max(...sm), end: med(sm.slice(-25)) };
+  }
+  return out;
+}
+// 트렌드 2: 화면의 고정 눈금 범위(ST 0~200 MW, 압력 0~10 bar, 유량 0~190 t/h)로 환산한다.
+// 사진마다 생기는 높이 차이는 지금 값(ST 출력, 공정증기)으로 맞춘다.
+function fillTrend2(cv, say) {
+  const S2 = 1.012, B2 = 0.019;                            // 12/16 사진에서 잰 높이→눈금 환산값
+  const t = traceTrend(cv, { st: isBlue, p: isRed, f: isDark });
+  if (!t) return say("그래프를 알아보지 못해 최소·최대를 넣지 않았습니다.", "warn");
+  const off = (id, key, range) => {                        // 지금 값과 크게 다르면(어제 값 등) 쓰지 않는다
+    const now = Number($(id).value), b = now / range - S2 * t[key].end;
+    return now > 0 && Math.abs(b - B2) < 0.035 ? b : null;
+  };
+  const bSt = off("st", "st", 200), bF = off("steam", "f", 190);
+  const known = [bSt, bF].filter(b => b != null), bP = known.length ? known.reduce((a, b) => a + b, 0) / known.length : B2;
+  const done = [];
+  for (const [key, re, range, b, dec, name] of [["st", /^ST\s*Load/i, 200, bSt ?? bP, 0, "ST"], ["p", /press/i, 10, bP, 1, "압력"], ["f", /flow/i, 190, bF ?? bP, 0, "유량"]]) {
+    const i = rows.find(i => re.test($("l" + i).value.trim()));
+    if (i == null) continue;
+    const val = f => ((S2 * f + b) * range).toFixed(dec);
+    $("a" + i).value = val(t[key].min); $("b" + i).value = val(t[key].max); done.push(`${name} ${val(t[key].min)}~${val(t[key].max)}`);
+  }
+  if (done.length) say(`자동 입력(근사값): ${done.join(", ")}. 확인하고 −/+ 로 고치세요.` + (known.length ? "" : " 메시지 입력의 ST·공정증기가 비었거나 달라 기본 보정을 썼습니다."), known.length ? "ok" : "warn");
+}
+function fillTrendRange(cv) {
+  const say = (msg, cls) => { $("fileHint").textContent += " · " + msg; $("fileHint").className = "hint " + cls; };
+  const now = { gt: Number($("gt").value), st: Number($("st").value) };
+  if (!(now.gt > 0) || !(now.st > 0)) return say("메시지 입력의 GT·ST 출력을 먼저 채우면 최소·최대를 자동으로 넣습니다.", "warn");
+  const t = traceTrend(cv, { gt: isBlue, st: isRed });
+  if (!t) return say("그래프를 알아보지 못해 최소·최대를 넣지 않았습니다.", "warn");
+  const done = [];
+  for (const [key, re, name] of [["gt", /^GT/i, "GT"], ["st", /^ST\s*Load/i, "ST"]]) {
+    const i = rows.find(i => re.test($("l" + i).value.trim()));
+    if (i == null || !(t[key].end > 0)) continue;
+    const lo = Math.round(now[key] * t[key].min / t[key].end), hi = Math.round(now[key] * t[key].max / t[key].end);
+    $("a" + i).value = lo; $("b" + i).value = hi; done.push(`${name} ${lo}~${hi}`);
+  }
+  if (done.length) say(`자동 입력: ${done.join(", ")} (지금 값 GT ${now.gt}, ST ${now.st} 기준의 근사값. 확인 후 고치세요)`, "ok");
+}
+
 /* ---------- 사진 불러오기 ---------- */
 async function loadFromSrc(src, name) {
   const mine = cur;
@@ -837,6 +942,8 @@ async function loadFromSrc(src, name) {
     $("fileHint").textContent = (name ? name + " · " : "") + `${W}×${H}`;
     $("fileHint").className = "hint ok";
     setCropUI();
+    if (mine === 0) fillTrendRange(c);
+    else fillTrend2(c, (msg, cls) => { $("fileHint").textContent += " · " + msg; $("fileHint").className = "hint " + cls; });
     autoPlace();
   };
   im.onerror = () => { $("fileHint").textContent = "사진을 열 수 없습니다. 다른 사진으로 시도해 주세요."; $("fileHint").className = "hint warn"; };

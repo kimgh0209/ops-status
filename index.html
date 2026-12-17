@@ -185,6 +185,9 @@ input.ocr { outline: 3px solid #e0a800; background: rgba(224, 168, 0, .16) !impo
   <header>
     
     <p class="sub" id="today"></p>
+    <button type="button" id="shotBtn" style="display:block;width:100%;padding:14px;margin:6px 0 0;border:0;border-radius:12px;background:#1a3fb0;color:#fff;font-size:18px;font-weight:700">📷 DCS 화면 찍어서 값 채우기</button>
+    <input type="file" id="shotFile" accept="image/*" capture="environment" hidden>
+    <p class="hint" id="shotStatus" aria-live="polite"></p>
     <p class="hint ocrnote" id="ocrNote" hidden>노란 칸은 요약 화면 사진에서 읽은 값입니다. 화면과 맞는지 꼭 확인하세요. 직접 고치면 노란색이 사라집니다.</p>
   </header>
 
@@ -1071,20 +1074,20 @@ function fileToCanvas(file, maxSide, minSide) {
 }
 const clampN = (v, a, b) => Math.max(a, Math.min(b, v));
 
-/* 기준 화면(1500x2000으로 찍은 사진)에서 잰 라벨 중심과 값 상자 위치 */
+/* 기준 화면(2026-12-17에 정면으로 찍은 사진, 1971x2000)에서 잰 라벨 중심과 값 상자 위치 */
 const TPL = {
-  anchors: { temp: [543, 444], humidity: [503, 632], pressure: [516, 831], nox: [1198, 470], nh3: [1186, 638], gt: [253, 1010], st: [687, 1003], tl1: [1161, 1067], tl2: [1181, 1227], raw: [256, 1346], demi: [604, 1341], aic: [1083, 1461] },
+  anchors: { temp: [532, 86], humidity: [530, 377], pressure: [556, 661], nox: [1540, 122], nh3: [1512, 375], gt: [183, 897], st: [788, 891], tl1: [1464, 989], tl2: [1487, 1212], raw: [216, 1347], demi: [670, 1354], aic: [1339, 1514], steam: [1459, 706] },
   boxes: {
-    temp: [440, 492, 545, 545], humidity: [442, 722, 548, 775], pressure: [446, 892, 552, 945],
-    nox: [1082, 524, 1184, 573], nh3: [1080, 721, 1185, 770],
-    gt: [150, 1065, 317, 1150], st: [612, 1060, 779, 1148], gtkw: [178, 1205, 285, 1257], stkw: [637, 1197, 740, 1248],
-    tl1: [1044, 1140, 1147, 1190], tl2: [1044, 1280, 1147, 1330], aic: [1047, 1503, 1147, 1551], steam: [1064, 948, 1172, 995],
-    raw: [224, 1740, 330, 1792], demi: [565, 1741, 668, 1790]
+    temp: [428, 164, 578, 240], humidity: [439, 498, 588, 568], pressure: [446, 738, 593, 808],
+    nox: [1364, 205, 1520, 282], nh3: [1355, 500, 1509, 569],
+    gt: [50, 973, 272, 1085], st: [680, 973, 916, 1095], gtkw: [95, 1163, 237, 1229], stkw: [714, 1166, 858, 1232],
+    tl1: [1291, 1095, 1436, 1165], tl2: [1288, 1287, 1432, 1356], aic: [1279, 1584, 1425, 1653], steam: [1300, 828, 1458, 896],
+    raw: [185, 1852, 317, 1915], demi: [624, 1865, 761, 1926]
   }
 };
 const LABEL_RE = {
   temp: /TEMPERATURE/, humidity: /HUMIDITY/, pressure: /PRESSURE/, nox: /STACKN[O0]X|FLUEGAS.*N[O0]X/, nh3: /NH[3S].*SLIP|SLIP/,
-  gt: /GTPOWER/, st: /STPOWER/, tl1: /1TL/, tl2: /2TL/, raw: /RAWWTR/, demi: /DWSTOR|STORTK/, aic: /INTAKE/
+  gt: /GTPOWER/, st: /STPOWER/, tl1: /1TL/, tl2: /2TL/, raw: /RAWWTR/, demi: /DWSTOR|STORTK/, aic: /INTAKE/, steam: /PROCESSSTEAM/
 };
 const OCR_RULES = {
   temp: { min: -40, max: 60, dec: 1 }, humidity: { min: 0, max: 100, dec: 1 }, pressure: { min: 900, max: 1100 },
@@ -1121,6 +1124,45 @@ function fitSimilarity(pairs) {
   return T;
 }
 
+// 비스듬히 찍은 사진(사다리꼴)까지 펴서 맞추는 원근 변환. 라벨이 모자라거나 결과가 이상하면 null
+function fitPerspective(pairs) {
+  const K = 1000;                                          // 계산 안정용 축척
+  const solve = (A, b) => {
+    const n = b.length, M = A.map((r, i) => r.concat(b[i]));
+    for (let c = 0; c < n; c++) {
+      let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+      if (Math.abs(M[p][c]) < 1e-9) return null;
+      [M[c], M[p]] = [M[p], M[c]];
+      for (let r = 0; r < n; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let j = c; j <= n; j++) M[r][j] -= f * M[c][j]; }
+    }
+    return M.map((r, i) => r[n] / r[i]);
+  };
+  const fit = ps => {
+    const N = Array.from({ length: 8 }, () => new Array(8).fill(0)), v = new Array(8).fill(0);
+    ps.forEach(([r, o]) => {
+      const x = r[0] / K, y = r[1] / K, X = o[0] / K, Y = o[1] / K;
+      [[[x, y, 1, 0, 0, 0, -X * x, -X * y], X], [[0, 0, 0, x, y, 1, -Y * x, -Y * y], Y]].forEach(([row, t]) => {
+        for (let i = 0; i < 8; i++) { v[i] += row[i] * t; for (let j = 0; j < 8; j++) N[i][j] += row[i] * row[j]; }
+      });
+    });
+    return solve(N, v);
+  };
+  const ap = (h, p) => {
+    const x = p[0] / K, y = p[1] / K, w = h[6] * x + h[7] * y + 1;
+    return [(h[0] * x + h[1] * y + h[2]) / w * K, (h[3] * x + h[4] * y + h[5]) / w * K];
+  };
+  const err = (h, [r, o]) => { const q = ap(h, r); return Math.hypot(q[0] - o[0], q[1] - o[1]); };
+  let ps = pairs.slice();
+  while (ps.length >= 6) {
+    const h = fit(ps); if (!h) return null;
+    const res = ps.map(p => err(h, p)), worst = res.indexOf(Math.max(...res));
+    const scale = Math.hypot(h[0] - h[6] * h[2], h[3] - h[6] * h[5]);
+    if (res[worst] <= 30 * scale) return { n: ps.length, apply: p => ap(h, p) };
+    ps.splice(worst, 1);                                   // 가장 어긋난 라벨을 빼고 다시 계산
+  }
+  return null;
+}
+
 // 예상 위치 주변의 작은 구역에서 흰 상자를 정확히 찾는다
 function refineBox(src, pr) {
   const w = pr.x1 - pr.x0, h = pr.y1 - pr.y0, ex = 0.4;
@@ -1131,7 +1173,8 @@ function refineBox(src, pr) {
   const cx = c.getContext("2d", { willReadFrequently: true });
   cx.drawImage(src, win.x0, win.y0, ww, wh, 0, 0, sw, sh);
   const px = cx.getImageData(0, 0, sw, sh).data, n = sw * sh, g = new Float32Array(n);
-  for (let i = 0, j = 0; i < px.length; i += 4, j++) g[j] = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+  // 가장 어두운 색 성분을 쓴다: 흰 상자는 밝게, 노란 알람 테두리는 어둡게 보인다
+  for (let i = 0, j = 0; i < px.length; i += 4, j++) g[j] = Math.min(px[i], px[i + 1], px[i + 2]);
   const ring = [], core = [];
   const rx0 = (pr.x0 - win.x0) * sc, rx1 = (pr.x1 - win.x0) * sc, ry0 = (pr.y0 - win.y0) * sc, ry1 = (pr.y1 - win.y0) * sc;
   const mx = (rx1 - rx0) * 0.25, my = (ry1 - ry0) * 0.25;
@@ -1313,20 +1356,22 @@ async function readSummary(file, dbg) {
   }
   if (dbg) dbg.foundKeys = foundKeys;
   if (pairs.length < 3) return { _err: "labels", found: foundKeys.length };
-  const T = fitSimilarity(pairs);
-  if (dbg) dbg.T = { s: T.s, a: T.a, b: T.b, tx: T.tx, ty: T.ty, n: T.n };
+  const P = fitPerspective(pairs), T = P || fitSimilarity(pairs);
+  if (dbg) dbg.T = { n: T.n, persp: !!P };
   const out = {}, pred = {}, refined = {};
   const jobs = [];
   for (const key of Object.keys(TPL.boxes)) {
     const [x0, y0, x1, y1] = TPL.boxes[key];
-    const c = T.apply([(x0 + x1) / 2, (y0 + y1) / 2]), hw = (x1 - x0) / 2 * T.s, hh = (y1 - y0) / 2 * T.s;
+    const c = T.apply([(x0 + x1) / 2, (y0 + y1) / 2]);
+    const l = T.apply([x0, (y0 + y1) / 2]), r = T.apply([x1, (y0 + y1) / 2]), u = T.apply([(x0 + x1) / 2, y0]), d = T.apply([(x0 + x1) / 2, y1]);
+    const hw = Math.hypot(r[0] - l[0], r[1] - l[1]) / 2, hh = Math.hypot(d[0] - u[0], d[1] - u[1]) / 2;
     const pr = { x0: c[0] - hw, x1: c[0] + hw, y0: c[1] - hh, y1: c[1] + hh };
     pred[key] = pr;
     let rb = refineBox(srcC, pr);
     // 정밀 탐색 결과가 예상 크기와 너무 다르면 믿지 않는다
     if (rb) {
       const rw = (rb.x1 - rb.x0) / (hw * 2), rh = (rb.y1 - rb.y0) / (hh * 2);
-      if (rw < 0.85 || rw > 1.2 || rh < 0.85 || rh > 1.2) rb = null;
+      if (rw < 0.82 || rw > 1.2 || rh < 0.75 || rh > 1.2) rb = null;
     }
     refined[key] = rb;
     jobs.push([key, rb || { x0: pr.x0 - hw * 0.04, x1: pr.x1 + hw * 0.04, y0: pr.y0 - hh * 0.04, y1: pr.y1 + hh * 0.04 }, !!rb]);
@@ -1338,6 +1383,10 @@ async function readSummary(file, dbg) {
     r.refined = ok;
     out[key] = r;
   }
+  // 송전선로 값은 '-' 부호를 놓치면 위험하다: 상자를 정확히 못 찾았거나 두 선로의 부호가 다르면 믿지 않는다
+  const t1 = out.tl1, t2 = out.tl2;
+  for (const t of [t1, t2]) if (t && !t.refined) t.sure = false;
+  if (t1 && t2 && t1.v != null && t2.v != null && (Number(t1.v) < 0) !== (Number(t2.v) < 0)) t1.sure = t2.sure = false;
   // kW 값은 같은 출력(MW)보다 조금 작아야 한다 (약 0.90~1.00배). 아니면 믿지 않는다
   for (const [mw, kw] of [["gt", "gtkw"], ["st", "stkw"]]) {
     const a = out[mw], b = out[kw]; if (!a || !b || !a.v) continue;
@@ -1419,6 +1468,79 @@ async function scanExtra(i) {
     }
   });
 }
+/* ---------- 맞춤 틀 촬영: 틀 안쪽만 잘라 바로 읽는다 ---------- */
+function readShot(file) {
+  const st = $("shotStatus");
+  st.className = "hint"; st.textContent = "사진에서 값 읽는 중… (처음에는 1~2분 걸릴 수 있습니다)";
+  ocrQueue = ocrQueue.then(async () => {
+    try {
+      const res = await readSummary(file);
+      if (res._err) { st.className = "hint warn"; st.textContent = "요약 화면을 알아보지 못했습니다. 틀에 맞춰 다시 찍어 주세요. 입력 칸은 바꾸지 않았습니다."; return; }
+      // 어제 값이 섞여 나가지 않도록, 읽을 칸을 먼저 모두 비운다
+      OCR_IDS.forEach(id => { fillField(id, ""); $(id).classList.remove("ocr"); });
+      const { got, maybe } = applyReading(res);
+      const none = OCR_IDS.filter(id => !$(id).value).length;
+      st.className = "hint " + (none ? "warn" : "ok");
+      st.textContent = got.length + "개 값을 넣었습니다. 노란 칸을 화면과 맞는지 확인하세요."
+        + (maybe.length ? " 자신이 없어 넣지 않은 값: " + maybe.join(" · ") + "." : "")
+        + (none ? " 빈칸 " + none + "개는 직접 입력하세요." : "");
+    } catch (e) {
+      st.className = "hint warn"; st.textContent = "글자 읽기에 실패했습니다. 인터넷 연결을 확인하거나 직접 입력해 주세요.";
+    }
+  });
+}
+// 틀 안에 옅게 그려 주는 값 상자 위치 (기준 화면 좌표)
+function guideSvg() {
+  const boxes = Object.values(TPL.boxes).map(b => `<rect x="${b[0]}" y="${b[1]}" width="${b[2] - b[0]}" height="${b[3] - b[1]}" fill="none" stroke="#ffe14d" stroke-width="5"/>`).join("");
+  return `<rect x="4" y="4" width="1963" height="1992" fill="none" stroke="#fff" stroke-width="10"/>` + boxes;
+}
+async function openShot() {
+  const fallback = () => $("shotFile").click();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return fallback();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+  } catch (e) { return fallback(); }
+  const box = document.createElement("div");
+  box.id = "shotCam"; box.style.cssText = "position:fixed;inset:0;z-index:1000;background:#000";
+  box.innerHTML = `<video playsinline muted autoplay style="position:absolute;left:0;top:0;width:100%;height:calc(100% - 130px);object-fit:contain"></video>
+    <svg viewBox="0 0 1971 2000" style="position:absolute;pointer-events:none;opacity:.75">${guideSvg()}</svg>
+    <p style="position:absolute;left:0;right:0;bottom:84px;margin:0;text-align:center;color:#fff;font-size:15px">노란 네모가 화면의 숫자에 겹치게 맞춰 주세요</p>
+    <div style="position:absolute;left:12px;right:12px;bottom:18px;display:flex;gap:10px">
+      <button type="button" data-a="cancel" style="flex:1;padding:16px;border:1px solid #666;border-radius:12px;background:#111;color:#fff;font-size:17px">취소</button>
+      <button type="button" data-a="take" style="flex:2;padding:16px;border:0;border-radius:12px;background:#6cb4e4;color:#000;font-size:18px;font-weight:700">찍기</button></div>`;
+  document.body.appendChild(box);
+  const video = box.querySelector("video"), svg = box.querySelector("svg");
+  video.srcObject = stream; video.play().catch(() => {});
+  // 틀의 위치를 카메라 화소 좌표로 정하고, 보이는 화면에 맞춰 겹쳐 놓는다
+  const frame = () => {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const w = Math.min(vw * 0.94, vh * 0.94 * 1971 / 2000), h = w * 2000 / 1971;
+    return { vw, vh, x: (vw - w) / 2, y: (vh - h) / 2, w, h };
+  };
+  const place = () => {
+    const f = frame(); if (!f.vw) return;
+    const s = Math.min(video.clientWidth / f.vw, video.clientHeight / f.vh);
+    svg.style.left = (video.clientWidth - f.vw * s) / 2 + f.x * s + "px";
+    svg.style.top = (video.clientHeight - f.vh * s) / 2 + f.y * s + "px";
+    svg.style.width = f.w * s + "px"; svg.style.height = f.h * s + "px";
+  };
+  video.addEventListener("loadedmetadata", place); video.addEventListener("resize", place); window.addEventListener("resize", place);
+  const close = () => { stream.getTracks().forEach(t => t.stop()); window.removeEventListener("resize", place); box.remove(); };
+  box.querySelector('[data-a="cancel"]').addEventListener("click", close);
+  box.querySelector('[data-a="take"]').addEventListener("click", () => {
+    const f = frame(); if (!f.vw) return;
+    const m = f.w * 0.03;                                  // 틀보다 조금 넓게 잘라 가장자리 글자를 살린다
+    const x0 = Math.max(0, f.x - m), y0 = Math.max(0, f.y - m), x1 = Math.min(f.vw, f.x + f.w + m), y1 = Math.min(f.vh, f.y + f.h + m);
+    const c = document.createElement("canvas"); c.width = Math.round(x1 - x0); c.height = Math.round(y1 - y0);
+    c.getContext("2d").drawImage(video, x0, y0, x1 - x0, y1 - y0, 0, 0, c.width, c.height);
+    close();
+    c.toBlob(b => { if (b) readShot(new File([b], "dcs.jpg", { type: "image/jpeg" })); }, "image/jpeg", 0.95);
+  });
+}
+$("shotBtn").addEventListener("click", openShot);
+$("shotFile").addEventListener("change", () => { const f = $("shotFile").files[0]; if (f) readShot(f); $("shotFile").value = ""; });
+
 document.addEventListener("tabshow", e => {
   if (e.detail !== "msg") return;
   OCR_IDS.forEach(id => { if (!$(id).value) $(id).classList.remove("ocr"); });
